@@ -1,1 +1,4 @@
 /target
+mp3_to_midi/.venv/
+__pycache__/
+midis/

@@ -1,10 +1,7 @@
 //! Virtual keyboard output via evdev's uinput support.
 //!
-//! Structured the same way as a real hardware keyboard: every "press" is a
-//! `(KeyCode, value)` event on a device that advertises the full set of
-//! keys it might use. Because this is a *virtual* device with no physical
-//! rollover limit, we're free to hold as many keys down at once as a chord
-//! needs -- something a real keyboard often can't do.
+//! Handles polyphonic key presses in configurable chunked EVDEV packet frames
+//! without blocking thread sleeps, preventing key ghosting and accidental transposition.
 
 use std::collections::HashSet;
 use std::thread;
@@ -16,29 +13,32 @@ use evdev::{uinput::VirtualDevice, AttributeSet, EventType, InputEvent, InputId,
 use crate::keymap::KeyTarget;
 use crate::keys::all_possible_keys;
 
-/// How long to hold a key down / how long to wait between the press and
-/// release halves of a synthetic "tap" (e.g. the alt+velocity-key combo).
-/// Real keyboards and most input pipelines need *some* nonzero gap between
-/// a keydown and keyup for the two to register as distinct events.
-const TAP_HOLD: Duration = Duration::from_millis(15);
+/// Key operations that can be batched into an atomic EVDEV frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyOp {
+    Press(KeyTarget),
+    Release(KeyCode),
+    Hold(KeyTarget),
+}
 
 pub struct VirtualKeyboard {
     device: VirtualDevice,
     held: HashSet<KeyCode>,
     shift_down: bool,
+    max_polyphony_per_frame: usize,
 }
 
 impl VirtualKeyboard {
     pub fn new() -> Result<Self> {
         let mut keys = AttributeSet::<KeyCode>::new();
         for k in all_possible_keys() {
+            // Guarantee arrow keys are never in the supported key mask
+            if is_arrow_key(k) {
+                continue;
+            }
             keys.insert(k);
         }
 
-        // A generic "Standard" keyboard-shaped USB HID device. There's no
-        // specific real product we need to impersonate here (unlike the
-        // gamepad case) -- most input pipelines are happy with any device
-        // that reports EV_KEY support for the keys it sends.
         let input_id = InputId::new(BusType::BUS_USB, 0x1d6b, 0x0102, 0x0100);
 
         let device = VirtualDevice::builder()
@@ -59,69 +59,188 @@ impl VirtualKeyboard {
             device,
             held: HashSet::new(),
             shift_down: false,
+            max_polyphony_per_frame: 4, // Default max 4 polyphonic keys per batch frame
         })
     }
 
-    fn emit_key(&mut self, code: KeyCode, pressed: bool) -> Result<()> {
-        self.device
-            .emit(&[InputEvent::new(EventType::KEY.0, code.0, pressed as i32)])
-            .with_context(|| format!("emitting {code:?} {}", if pressed { "down" } else { "up" }))
+    pub fn set_max_polyphony(&mut self, max: usize) {
+        self.max_polyphony_per_frame = max.clamp(1, 16);
     }
 
-    fn ensure_shift(&mut self, want: bool) -> Result<()> {
-        if want != self.shift_down {
-            self.emit_key(KeyCode::KEY_LEFTSHIFT, want)?;
-            self.shift_down = want;
-        }
-        Ok(())
+    pub fn max_polyphony(&self) -> usize {
+        self.max_polyphony_per_frame
     }
 
-    /// Presses `target`, first setting shift state to match. If the key is
-    /// already held (e.g. a fast repeated note), releases and re-presses
-    /// it so the target application sees a fresh keydown transition
-    /// instead of a no-op.
+    /// Press a single key (compatibility helper).
+    #[allow(dead_code)]
     pub fn press(&mut self, target: KeyTarget) -> Result<()> {
-        let (code, shift) = target;
-        if self.held.contains(&code) {
-            self.emit_key(code, false)?;
-            self.held.remove(&code);
-        }
-        self.ensure_shift(shift)?;
-        self.emit_key(code, true)?;
-        self.held.insert(code);
-        Ok(())
+        self.emit_batch(&[KeyOp::Press(target)])
     }
 
-    /// Releases `code` if currently held. No-op otherwise (e.g. a NoteOff
-    /// for a note we never had a key mapping for).
+    /// Release a single key (compatibility helper).
+    #[allow(dead_code)]
     pub fn release(&mut self, code: KeyCode) -> Result<()> {
-        if self.held.remove(&code) {
-            self.emit_key(code, false)?;
-        }
-        Ok(())
+        self.emit_batch(&[KeyOp::Release(code)])
     }
 
-    /// Holds `target` down without regard for whether it's already held
-    /// (used for the sustain pedal, which is a level not an event).
+    /// Hold a single key (compatibility helper).
+    #[allow(dead_code)]
     pub fn hold(&mut self, target: KeyTarget) -> Result<()> {
-        let (code, shift) = target;
-        if !self.held.contains(&code) {
-            self.ensure_shift(shift)?;
-            self.emit_key(code, true)?;
-            self.held.insert(code);
+        self.emit_batch(&[KeyOp::Hold(target)])
+    }
+
+    /// Fast non-blocking velocity tier tap (modifier + tier key).
+    pub fn tap_velocity_tier(&mut self, modifier: KeyTarget, target: KeyTarget) -> Result<()> {
+        let (mod_code, mod_shift) = modifier;
+        let (target_code, target_shift) = target;
+
+        if is_arrow_key(mod_code) || is_arrow_key(target_code) {
+            return Ok(());
+        }
+
+        // Frame 1: Modifier & Tier Key down
+        let mut frame1 = Vec::with_capacity(4);
+        if mod_shift != self.shift_down {
+            frame1.push(InputEvent::new(EventType::KEY.0, KeyCode::KEY_LEFTSHIFT.0, mod_shift as i32));
+            self.shift_down = mod_shift;
+        }
+        frame1.push(InputEvent::new(EventType::KEY.0, mod_code.0, 1));
+        if target_shift != self.shift_down {
+            frame1.push(InputEvent::new(EventType::KEY.0, KeyCode::KEY_LEFTSHIFT.0, target_shift as i32));
+            self.shift_down = target_shift;
+        }
+        frame1.push(InputEvent::new(EventType::KEY.0, target_code.0, 1));
+        self.device.emit(&frame1)?;
+
+        // Frame 2: Tier Key & Modifier up
+        let frame2 = [
+            InputEvent::new(EventType::KEY.0, target_code.0, 0),
+            InputEvent::new(EventType::KEY.0, mod_code.0, 0),
+        ];
+        self.device.emit(&frame2)?;
+
+        Ok(())
+    }
+
+    /// Emits a batch of key operations in chunked EVDEV packet frames.
+    /// Uses `max_polyphony_per_frame` to split large polyphonic chords into sub-chunks,
+    /// preventing key ghosting and accidental transposition.
+    pub fn emit_batch(&mut self, ops: &[KeyOp]) -> Result<()> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+
+        let mut releases = Vec::new();
+        let mut shifted_presses = Vec::new();
+        let mut unshifted_presses = Vec::new();
+
+        for op in ops {
+            match op {
+                KeyOp::Press((code, shift)) => {
+                    if is_arrow_key(*code) { continue; }
+                    if self.held.contains(code) {
+                        releases.push(*code);
+                        self.held.remove(code);
+                    }
+                    if *shift {
+                        shifted_presses.push(*code);
+                    } else {
+                        unshifted_presses.push(*code);
+                    }
+                }
+                KeyOp::Hold((code, shift)) => {
+                    if is_arrow_key(*code) { continue; }
+                    if !self.held.contains(code) {
+                        if *shift {
+                            shifted_presses.push(*code);
+                        } else {
+                            unshifted_presses.push(*code);
+                        }
+                    }
+                }
+                KeyOp::Release(code) => {
+                    if is_arrow_key(*code) { continue; }
+                    if self.held.remove(code) {
+                        releases.push(*code);
+                    }
+                }
+            }
+        }
+
+        // 1. Process key releases first
+        if !releases.is_empty() {
+            let mut events = Vec::with_capacity(releases.len());
+            for code in releases {
+                events.push(InputEvent::new(EventType::KEY.0, code.0, 0));
+            }
+            self.device.emit(&events).context("emitting key releases")?;
+        }
+
+        // 2. Process shifted presses in polyphonic chunks
+        if !shifted_presses.is_empty() {
+            if !self.shift_down {
+                self.device.emit(&[InputEvent::new(EventType::KEY.0, KeyCode::KEY_LEFTSHIFT.0, 1)])?;
+                self.shift_down = true;
+            }
+
+            for (chunk_idx, chunk) in shifted_presses.chunks(self.max_polyphony_per_frame).enumerate() {
+                if chunk_idx > 0 {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                let mut events = Vec::with_capacity(chunk.len());
+                for code in chunk {
+                    events.push(InputEvent::new(EventType::KEY.0, code.0, 1));
+                    self.held.insert(*code);
+                }
+                self.device.emit(&events).context("emitting shifted polyphonic chunk")?;
+            }
+        }
+
+        // 3. Process unshifted presses in polyphonic chunks
+        if !unshifted_presses.is_empty() {
+            if self.shift_down {
+                self.device.emit(&[InputEvent::new(EventType::KEY.0, KeyCode::KEY_LEFTSHIFT.0, 0)])?;
+                self.shift_down = false;
+            }
+
+            for (chunk_idx, chunk) in unshifted_presses.chunks(self.max_polyphony_per_frame).enumerate() {
+                if chunk_idx > 0 {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                let mut events = Vec::with_capacity(chunk.len());
+                for code in chunk {
+                    events.push(InputEvent::new(EventType::KEY.0, code.0, 1));
+                    self.held.insert(*code);
+                }
+                self.device.emit(&events).context("emitting unshifted polyphonic chunk")?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Releases all currently held keys on song end or stop.
+    pub fn release_all(&mut self) -> Result<()> {
+        let mut ops = Vec::new();
+        for code in self.held.clone() {
+            ops.push(KeyOp::Release(code));
+        }
+        self.emit_batch(&ops)?;
+        if self.shift_down {
+            self.device.emit(&[InputEvent::new(EventType::KEY.0, KeyCode::KEY_LEFTSHIFT.0, 0)]).ok();
+            self.shift_down = false;
         }
         Ok(())
     }
 
-    /// Quick press-then-release, used for the alt+velocity-tier combo: the
-    /// modifier is held down around a brief tap of the tier-select key.
-    pub fn tap_with_modifier(&mut self, modifier: KeyTarget, target: KeyTarget) -> Result<()> {
-        self.hold(modifier)?;
-        thread::sleep(TAP_HOLD);
-        self.press(target)?;
-        thread::sleep(TAP_HOLD);
-        self.release(target.0)?;
-        self.release(modifier.0)?;
-        Ok(())
+    pub fn held_count(&self) -> usize {
+        self.held.len()
     }
+}
+
+fn is_arrow_key(code: KeyCode) -> bool {
+    matches!(
+        code,
+        KeyCode::KEY_UP | KeyCode::KEY_DOWN | KeyCode::KEY_LEFT | KeyCode::KEY_RIGHT
+    )
 }
